@@ -252,6 +252,162 @@ class TunnelReliabilityTests(unittest.TestCase):
             self.assertTrue(bridge_cli._is_managed_tunnel_pid(44444, "ssh", expected_started_at="134000000"))
             self.assertFalse(bridge_cli._is_managed_tunnel_pid(44444, "ssh", expected_started_at="999999999"))
 
+    def test_frp_provider_resolution_and_find_frpc(self):
+        self.assertEqual(bridge_cli._resolve_tunnel_provider("frp"), "frp")
+        self.assertEqual(bridge_cli._resolve_tunnel_provider("frpc"), "frp")
+        with tempfile.TemporaryDirectory() as tmp:
+            frpc_bin = Path(tmp) / ("frpc.exe" if os.name == "nt" else "frpc")
+            frpc_bin.write_text("stub", encoding="utf-8")
+            with patch.dict(os.environ, {"GEMINI_BRIDGE_FRPC_BIN": str(frpc_bin)}, clear=False):
+                self.assertEqual(bridge_cli._find_frpc(), str(frpc_bin))
+
+        with (
+            patch("gemini_bridge.cli.os.name", "posix"),
+            patch("gemini_bridge.cli.sys.platform", "darwin"),
+            patch(
+                "gemini_bridge.cli.subprocess.run",
+                return_value=SimpleNamespace(returncode=0, stdout="frpc\n"),
+            ),
+            patch("gemini_bridge.cli._process_start_token", return_value="Mon Dec 14 10:00:00 2026"),
+        ):
+            self.assertTrue(
+                bridge_cli._is_managed_tunnel_pid(88881, "frpc", expected_started_at="Mon Dec 14 10:00:00 2026")
+            )
+            self.assertFalse(
+                bridge_cli._is_managed_tunnel_pid(88881, "frpc", expected_started_at="Mon Dec 14 09:00:00 2026")
+            )
+
+    def test_start_frp_tunnel_process_structured_and_config_path(self):
+        class ReadyStdout:
+            def __init__(self):
+                self._sent = False
+
+            def read1(self, _size):
+                if not self._sent:
+                    self._sent = True
+                    return b"2026-12-14 [I] start proxy success\n"
+                return b""
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 55555
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = ReadyStdout()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with (
+                patch("gemini_bridge.cli._find_frpc", return_value="/usr/local/bin/frpc"),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job", return_value=None),
+                patch("gemini_bridge.cli.subprocess.Popen", return_value=fake_proc) as popen_mock,
+            ):
+                origin, proc = bridge_cli.start_frp_tunnel_process(
+                    "https://bridge-home.example.com",
+                    47645,
+                    directory=state,
+                    server_addr="203.0.113.10",
+                    server_port=7000,
+                    token="tok-secret",
+                    remote_port=17645,
+                    proxy_name="gemini-bridge-home",
+                )
+            self.assertEqual(origin, "https://bridge-home.example.com")
+            self.assertIs(proc, fake_proc)
+            runtime_cfg = state / "frpc.runtime.toml"
+            self.assertTrue(runtime_cfg.is_file())
+            text = runtime_cfg.read_text(encoding="utf-8")
+            self.assertIn('serverAddr = "203.0.113.10"', text)
+            self.assertIn("serverPort = 7000", text)
+            self.assertIn('auth.token = "tok-secret"', text)
+            self.assertIn("localPort = 47645", text)
+            self.assertIn("remotePort = 17645", text)
+            self.assertEqual(popen_mock.call_args.args[0], ["/usr/local/bin/frpc", "-c", str(runtime_cfg)])
+
+            custom_cfg = state / "custom-frpc.toml"
+            custom_cfg.write_text('serverAddr = "1.2.3.4"\n', encoding="utf-8")
+            fake_proc2 = MagicMock()
+            fake_proc2.pid = 55556
+            fake_proc2.poll.return_value = None
+            fake_proc2.stdout = ReadyStdout()
+            with (
+                patch("gemini_bridge.cli._find_frpc", return_value="/usr/local/bin/frpc"),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job", return_value=None),
+                patch("gemini_bridge.cli.subprocess.Popen", return_value=fake_proc2) as popen_mock2,
+            ):
+                origin2, _ = bridge_cli.start_frp_tunnel_process(
+                    "https://bridge-work.example.com",
+                    47645,
+                    directory=state,
+                    config_path=str(custom_cfg),
+                )
+            self.assertEqual(origin2, "https://bridge-work.example.com")
+            self.assertEqual(popen_mock2.call_args.args[0], ["/usr/local/bin/frpc", "-c", str(custom_cfg)])
+
+    def test_start_frp_tunnel_process_errors_and_context_routing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with self.assertRaises(ValueError):
+                bridge_cli.start_frp_tunnel_process(
+                    None, 47645, directory=state, server_addr="1.2.3.4", remote_port=17645
+                )
+            with self.assertRaises(ValueError):
+                bridge_cli.start_frp_tunnel_process(
+                    "https://mcp.example.com", 47645, directory=state, server_addr="1.2.3.4"
+                )
+            with patch("gemini_bridge.cli._find_frpc", return_value=None):
+                with self.assertRaises(ValueError):
+                    bridge_cli.start_frp_tunnel_process(
+                        "https://mcp.example.com",
+                        47645,
+                        directory=state,
+                        server_addr="1.2.3.4",
+                        remote_port=17645,
+                    )
+
+            class EarlyExitStdout:
+                def __init__(self):
+                    self._sent = False
+
+                def read1(self, _size):
+                    if not self._sent:
+                        self._sent = True
+                        return b"login to server failed: connection refused\n"
+                    return b""
+
+            bad_proc = MagicMock()
+            bad_proc.pid = 55557
+            bad_proc.poll.return_value = 1
+            bad_proc.returncode = 1
+            bad_proc.stdout = EarlyExitStdout()
+            with (
+                patch("gemini_bridge.cli._find_frpc", return_value="/usr/local/bin/frpc"),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job", return_value=None),
+                patch("gemini_bridge.cli.subprocess.Popen", return_value=bad_proc),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    bridge_cli.start_frp_tunnel_process(
+                        "https://mcp.example.com",
+                        47645,
+                        directory=state,
+                        server_addr="1.2.3.4",
+                        remote_port=17645,
+                    )
+                self.assertIn("connection refused", str(ctx.exception))
+
+        args = SimpleNamespace(
+            origin="https://bridge-home.example.com",
+            tunnel_token=None,
+            tunnel_provider="frp",
+            frp_config=None,
+            frp_server_addr="203.0.113.10",
+            frp_server_port=7000,
+            frp_token="tok",
+            frp_remote_port=17645,
+            frp_proxy_name=None,
+        )
+        with patch("gemini_bridge.cli.frp_tunnel") as frp_ctx:
+            bridge_cli._resolve_tunnel_context("tunnel", args, 47645)
+            frp_ctx.assert_called_once()
+
 
 class DesktopControllerAndLifecycleTests(unittest.TestCase):
     def test_app_cli_wires_approval_wait_and_tunnel_provider(self):

@@ -215,7 +215,25 @@ DEFAULT_DESKTOP_PREFS = {
     "origin": "",
     "tunnelToken": "",
     "port": None,
+    "tunnelProvider": "auto",
+    "frpConfig": "",
+    "frpServerAddr": "",
+    "frpServerPort": 7000,
+    "frpToken": "",
+    "frpRemotePort": None,
+    "frpProxyName": "",
 }
+
+
+def _sanitize_port_field(raw_val, *, min_port=1024, default=None):
+    if raw_val not in (None, ""):
+        try:
+            val = int(raw_val)
+            if min_port <= val <= 65535:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
 def sanitize_desktop_prefs(raw: dict | None) -> dict:
@@ -225,21 +243,38 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
     auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "oauth"
     origin = str(src.get("origin") or "").strip()
     tunnel_token = str(src.get("tunnelToken") or "").strip()
-    port_raw = src.get("port")
-    port = None
-    if port_raw not in (None, ""):
-        try:
-            val = int(port_raw)
-            if 1024 <= val <= 65535:
-                port = val
-        except (TypeError, ValueError):
-            port = None
+    port = _sanitize_port_field(src.get("port"), min_port=1024, default=None)
+    raw_provider = str(src.get("tunnelProvider") or "auto").strip().casefold()
+    provider_map = {
+        "auto": "auto",
+        "cloudflare": "cloudflare",
+        "cf": "cloudflare",
+        "localhost.run": "localhost.run",
+        "lhr": "localhost.run",
+        "ssh": "localhost.run",
+        "frp": "frp",
+        "frpc": "frp",
+    }
+    tunnel_provider = provider_map.get(raw_provider, "auto")
+    frp_config = str(src.get("frpConfig") or "").strip()
+    frp_server_addr = str(src.get("frpServerAddr") or "").strip()
+    frp_server_port = _sanitize_port_field(src.get("frpServerPort"), min_port=1, default=7000)
+    frp_token = str(src.get("frpToken") or "").strip()
+    frp_remote_port = _sanitize_port_field(src.get("frpRemotePort"), min_port=1, default=None)
+    frp_proxy_name = str(src.get("frpProxyName") or "").strip()
     return {
         "mode": mode,
         "authMode": auth_mode,
         "origin": origin,
         "tunnelToken": tunnel_token,
         "port": port,
+        "tunnelProvider": tunnel_provider,
+        "frpConfig": frp_config,
+        "frpServerAddr": frp_server_addr,
+        "frpServerPort": frp_server_port,
+        "frpToken": frp_token,
+        "frpRemotePort": frp_remote_port,
+        "frpProxyName": frp_proxy_name,
     }
 
 
@@ -386,7 +421,13 @@ class ServiceController:
                 plugin=list(self._plugins) if self._plugins else None,
                 enable_power=self._enable_power,
                 approval_wait=approval_wait,
-                tunnel_provider=tunnel_provider,
+                tunnel_provider=tunnel_provider if tunnel_provider is not None else prefs["tunnelProvider"],
+                frp_config=prefs["frpConfig"] or None,
+                frp_server_addr=prefs["frpServerAddr"] or None,
+                frp_server_port=prefs["frpServerPort"],
+                frp_token=prefs["frpToken"] or None,
+                frp_remote_port=prefs["frpRemotePort"],
+                frp_proxy_name=prefs["frpProxyName"] or None,
             )
 
             def on_ready(origin, service, mcp_path="/mcp", auth_mode="oauth"):
@@ -410,6 +451,8 @@ class ServiceController:
                     external_tunnel = None
                     if use_managed_tunnel:
                         from .cli import (
+                            _resolve_tunnel_provider,
+                            start_frp_tunnel_process,
                             start_named_tunnel_process,
                             start_quick_tunnel_process,
                             stop_tunnel_process,
@@ -453,8 +496,36 @@ class ServiceController:
                                 args.port = resolved_port
                         token_val = prefs["tunnelToken"] or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN") or ""
                         origin_val = prefs["origin"] or os.environ.get("GEMINI_BRIDGE_ORIGIN") or ""
-                        provider_key = "" if token_val else (tunnel_provider or "")
-                        tkey = (resolved_port, token_val, origin_val if token_val else "", provider_key)
+                        provider_val = _resolve_tunnel_provider(
+                            tunnel_provider if tunnel_provider is not None else prefs.get("tunnelProvider")
+                        )
+                        frp_config_val = prefs["frpConfig"] or os.environ.get("GEMINI_BRIDGE_FRP_CONFIG") or ""
+                        frp_server_addr_val = prefs["frpServerAddr"] or os.environ.get("GEMINI_BRIDGE_FRP_SERVER_ADDR") or ""
+                        frp_server_port_val = prefs["frpServerPort"]
+                        if os.environ.get("GEMINI_BRIDGE_FRP_SERVER_PORT"):
+                            frp_server_port_val = os.environ.get("GEMINI_BRIDGE_FRP_SERVER_PORT")
+                        frp_token_val = prefs["frpToken"] or os.environ.get("GEMINI_BRIDGE_FRP_TOKEN") or ""
+                        frp_remote_port_val = prefs["frpRemotePort"]
+                        if frp_remote_port_val is None and os.environ.get("GEMINI_BRIDGE_FRP_REMOTE_PORT"):
+                            frp_remote_port_val = os.environ.get("GEMINI_BRIDGE_FRP_REMOTE_PORT")
+                        frp_proxy_name_val = prefs["frpProxyName"] or os.environ.get("GEMINI_BRIDGE_FRP_PROXY_NAME") or ""
+                        has_frp = bool(frp_config_val.strip() or frp_server_addr_val.strip())
+                        use_frp = provider_val == "frp" or (not token_val and has_frp and provider_val == "auto")
+                        if use_frp:
+                            tkey = (
+                                resolved_port,
+                                "frp",
+                                origin_val,
+                                frp_config_val,
+                                frp_server_addr_val,
+                                str(frp_server_port_val or ""),
+                                frp_token_val,
+                                str(frp_remote_port_val or ""),
+                                frp_proxy_name_val,
+                            )
+                        else:
+                            provider_key = "" if token_val else provider_val
+                            tkey = (resolved_port, token_val, origin_val if token_val else "", provider_key)
                         with self._lock:
                             reusable = (
                                 self._tunnel_proc is not None
@@ -471,7 +542,20 @@ class ServiceController:
                                 self._tunnel_key = None
                                 stop_tunnel_process(old_proc)
                         if external_tunnel is None:
-                            if token_val:
+                            if use_frp:
+                                t_origin, t_proc = start_frp_tunnel_process(
+                                    origin_val,
+                                    resolved_port,
+                                    directory=self.directory,
+                                    config_path=frp_config_val,
+                                    server_addr=frp_server_addr_val,
+                                    server_port=frp_server_port_val,
+                                    token=frp_token_val,
+                                    remote_port=frp_remote_port_val,
+                                    proxy_name=frp_proxy_name_val,
+                                    stop_event=stop_event,
+                                )
+                            elif token_val:
                                 t_origin, t_proc = start_named_tunnel_process(
                                     token_val, origin_val, resolved_port, directory=self.directory
                                 )
@@ -480,7 +564,7 @@ class ServiceController:
                                     resolved_port,
                                     stop_event=stop_event,
                                     directory=self.directory,
-                                    provider=tunnel_provider,
+                                    provider=provider_val,
                                 )
                             created_tunnel_proc = t_proc
                             with self._lock:

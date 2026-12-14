@@ -116,6 +116,12 @@ const state = {
     origin: "",
     tunnelToken: "",
     port: "",
+    tunnelProvider: "auto",
+    frpServerAddr: "",
+    frpServerPort: "7000",
+    frpToken: "",
+    frpRemotePort: "",
+    frpConfig: "",
   },
   desktopServiceBusy: false,
 };
@@ -831,21 +837,38 @@ function focusCheckedRadio(key) {
 function syncDesktopFormFromInfo(info, force = false) {
   if (!info?.prefs) return;
   if (state.desktopFormInitialized && state.desktopFormDirty && !force) return;
+  const rawProvider = String(info.prefs.tunnelProvider || "auto");
+  const tunnelProvider = ["auto", "cloudflare", "localhost.run", "frp"].includes(rawProvider) ? rawProvider : "auto";
   state.desktopForm = {
     mode: info.prefs.mode === "serve" ? "serve" : "tunnel",
     authMode: info.prefs.authMode === "secret-url" ? "secret-url" : "oauth",
     origin: info.prefs.origin || "",
     tunnelToken: info.prefs.tunnelToken || "",
     port: info.prefs.port ? String(info.prefs.port) : "",
+    tunnelProvider,
+    frpServerAddr: info.prefs.frpServerAddr || "",
+    frpServerPort: info.prefs.frpServerPort ? String(info.prefs.frpServerPort) : "7000",
+    frpToken: info.prefs.frpToken || "",
+    frpRemotePort: info.prefs.frpRemotePort ? String(info.prefs.frpRemotePort) : "",
+    frpConfig: info.prefs.frpConfig || "",
   };
   state.desktopFormInitialized = true;
   state.desktopFormDirty = false;
-  const originEl = $("desktop-origin-input");
-  const tokenEl = $("desktop-token-input");
-  const portEl = $("desktop-port-input");
-  if (originEl && document.activeElement !== originEl) originEl.value = state.desktopForm.origin;
-  if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = state.desktopForm.tunnelToken;
-  if (portEl && document.activeElement !== portEl) portEl.value = state.desktopForm.port;
+  const fieldBindings = [
+    ["desktop-provider-select", state.desktopForm.tunnelProvider],
+    ["desktop-origin-input", state.desktopForm.origin],
+    ["desktop-token-input", state.desktopForm.tunnelToken],
+    ["desktop-port-input", state.desktopForm.port],
+    ["desktop-frp-server-input", state.desktopForm.frpServerAddr],
+    ["desktop-frp-server-port-input", state.desktopForm.frpServerPort],
+    ["desktop-frp-token-input", state.desktopForm.frpToken],
+    ["desktop-frp-remote-port-input", state.desktopForm.frpRemotePort],
+    ["desktop-frp-config-input", state.desktopForm.frpConfig],
+  ];
+  for (const [id, val] of fieldBindings) {
+    const el = $(id);
+    if (el && document.activeElement !== el) el.value = val;
+  }
 }
 
 function readDesktopFormConfig() {
@@ -853,12 +876,26 @@ function readDesktopFormConfig() {
   const tunnelToken = ($("desktop-token-input")?.value ?? state.desktopForm.tunnelToken ?? "").trim();
   const portText = ($("desktop-port-input")?.value ?? state.desktopForm.port ?? "").trim();
   const portNum = portText ? Number.parseInt(portText, 10) : null;
+  const tunnelProvider = ($("desktop-provider-select")?.value ?? state.desktopForm.tunnelProvider ?? "auto").trim() || "auto";
+  const frpServerAddr = ($("desktop-frp-server-input")?.value ?? state.desktopForm.frpServerAddr ?? "").trim();
+  const frpServerPortText = ($("desktop-frp-server-port-input")?.value ?? state.desktopForm.frpServerPort ?? "").trim();
+  const frpServerPortNum = frpServerPortText ? Number.parseInt(frpServerPortText, 10) : 7000;
+  const frpToken = ($("desktop-frp-token-input")?.value ?? state.desktopForm.frpToken ?? "").trim();
+  const frpRemotePortText = ($("desktop-frp-remote-port-input")?.value ?? state.desktopForm.frpRemotePort ?? "").trim();
+  const frpRemotePortNum = frpRemotePortText ? Number.parseInt(frpRemotePortText, 10) : null;
+  const frpConfig = ($("desktop-frp-config-input")?.value ?? state.desktopForm.frpConfig ?? "").trim();
   return {
     mode: state.desktopForm.mode,
     authMode: state.desktopForm.authMode,
     origin,
     tunnelToken,
     port: Number.isFinite(portNum) ? portNum : null,
+    tunnelProvider,
+    frpServerAddr,
+    frpServerPort: Number.isFinite(frpServerPortNum) ? frpServerPortNum : 7000,
+    frpToken,
+    frpRemotePort: Number.isFinite(frpRemotePortNum) ? frpRemotePortNum : null,
+    frpConfig,
   };
 }
 
@@ -931,6 +968,16 @@ function renderDesktopBar() {
   if (modeTunnelBtn && modeServeBtn) {
     modeTunnelBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "tunnel"));
     modeServeBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "serve"));
+  }
+  const selectedProvider = $("desktop-provider-select")?.value ?? state.desktopForm.tunnelProvider ?? "auto";
+  const isFrpSelected = selectedProvider === "frp";
+  const frpFieldsEl = $("desktop-frp-fields");
+  const tokenInputEl = $("desktop-token-input");
+  if (frpFieldsEl) {
+    frpFieldsEl.hidden = !isFrpSelected;
+  }
+  if (tokenInputEl) {
+    tokenInputEl.hidden = isFrpSelected;
   }
   if (compatCheck) {
     compatCheck.checked = state.desktopForm.authMode === "secret-url";
@@ -1326,7 +1373,22 @@ function setupControls() {
       renderDesktopBar();
     });
 
-    for (const inputId of ["desktop-origin-input", "desktop-token-input", "desktop-port-input"]) {
+    $("desktop-provider-select")?.addEventListener("change", (event) => {
+      state.desktopForm.tunnelProvider = event.target.value || "auto";
+      state.desktopFormDirty = true;
+      renderDesktopBar();
+    });
+
+    for (const inputId of [
+      "desktop-origin-input",
+      "desktop-token-input",
+      "desktop-port-input",
+      "desktop-frp-server-input",
+      "desktop-frp-server-port-input",
+      "desktop-frp-token-input",
+      "desktop-frp-remote-port-input",
+      "desktop-frp-config-input",
+    ]) {
       $(inputId)?.addEventListener("input", () => {
         state.desktopFormDirty = true;
         renderDesktopBar();

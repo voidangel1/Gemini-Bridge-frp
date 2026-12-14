@@ -90,8 +90,21 @@
         <details id="desktop-advanced" class="desktop-advanced">
           <summary data-i18n="desktop.advanced">高级连接选项（固定域名 / 隧道 Token / 端口）</summary>
           <div class="desktop-adv-grid">
+            <select id="desktop-provider-select" class="desktop-input" aria-label="隧道通道" data-i18n-aria-label="desktop.providerAria">
+              <option value="auto" data-i18n="desktop.providerAuto">自动（Cloudflare 临时 / Token 固定隧道）</option>
+              <option value="cloudflare" data-i18n="desktop.providerCloudflare">Cloudflare Tunnel</option>
+              <option value="localhost.run" data-i18n="desktop.providerLhr">localhost.run (SSH 临时隧道)</option>
+              <option value="frp" data-i18n="desktop.providerFrp">FRP 内网穿透 (frpc)</option>
+            </select>
             <input id="desktop-origin-input" class="desktop-input" type="text" placeholder="公网 HTTPS 域名（可选，如 https://mcp.example.com）" aria-label="公网 HTTPS 域名" data-i18n-placeholder="desktop.originPlaceholder" data-i18n-aria-label="desktop.originAria">
             <input id="desktop-token-input" class="desktop-input" type="password" placeholder="Cloudflare Named Tunnel Token（可选，用于固定隧道）" aria-label="Cloudflare 隧道 Token" data-i18n-placeholder="desktop.tokenPlaceholder" data-i18n-aria-label="desktop.tokenAria">
+            <div id="desktop-frp-fields" class="desktop-adv-grid" hidden>
+              <input id="desktop-frp-server-input" class="desktop-input" type="text" placeholder="FRP 服务器地址（如 frp.example.com）" aria-label="FRP 服务器地址" data-i18n-placeholder="desktop.frpServerPlaceholder" data-i18n-aria-label="desktop.frpServerAria">
+              <input id="desktop-frp-server-port-input" class="desktop-input" type="number" min="1" max="65535" placeholder="FRP 服务端口（默认 7000）" aria-label="FRP 服务端口" data-i18n-placeholder="desktop.frpServerPortPlaceholder" data-i18n-aria-label="desktop.frpServerPortAria">
+              <input id="desktop-frp-token-input" class="desktop-input" type="password" placeholder="FRP 认证 Token（auth.token）" aria-label="FRP 认证 Token" data-i18n-placeholder="desktop.frpTokenPlaceholder" data-i18n-aria-label="desktop.frpTokenAria">
+              <input id="desktop-frp-remote-port-input" class="desktop-input" type="number" min="1" max="65535" placeholder="FRP 远程映射端口（如 17645）" aria-label="FRP 远程映射端口" data-i18n-placeholder="desktop.frpRemotePortPlaceholder" data-i18n-aria-label="desktop.frpRemotePortAria">
+              <input id="desktop-frp-config-input" class="desktop-input" type="text" placeholder="或直接指定本地 frpc.toml 路径（可选）" aria-label="frpc.toml 配置文件路径" data-i18n-placeholder="desktop.frpConfigPlaceholder" data-i18n-aria-label="desktop.frpConfigAria">
+            </div>
             <input id="desktop-port-input" class="desktop-input" type="number" min="1024" max="65535" placeholder="本机监听端口（1024–65535，默认 47645）" aria-label="监听端口" data-i18n-placeholder="desktop.portPlaceholder" data-i18n-aria-label="desktop.portAria">
           </div>
         </details>

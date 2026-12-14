@@ -708,6 +708,29 @@ class DesktopUiTests(unittest.TestCase):
             self.assertTrue(reply["ok"])
             self.assertEqual(os.environ.get("GEMINI_BRIDGE_STATE_DIR"), sentinel)
 
+        frp_prefs = sanitize_desktop_prefs({
+            "tunnelProvider": "frp",
+            "frpServerAddr": " 203.0.113.10 ",
+            "frpServerPort": "7000",
+            "frpToken": " tok ",
+            "frpRemotePort": "17645",
+            "frpConfig": " C:\\frpc.toml ",
+        })
+        self.assertEqual(frp_prefs["tunnelProvider"], "frp")
+        self.assertEqual(frp_prefs["frpServerAddr"], "203.0.113.10")
+        self.assertEqual(frp_prefs["frpServerPort"], 7000)
+        self.assertEqual(frp_prefs["frpToken"], "tok")
+        self.assertEqual(frp_prefs["frpRemotePort"], 17645)
+        self.assertEqual(frp_prefs["frpConfig"], "C:\\frpc.toml")
+        invalid_frp = sanitize_desktop_prefs({
+            "tunnelProvider": "unknown",
+            "frpServerPort": 99999,
+            "frpRemotePort": 0,
+        })
+        self.assertEqual(invalid_frp["tunnelProvider"], "auto")
+        self.assertEqual(invalid_frp["frpServerPort"], 7000)
+        self.assertIsNone(invalid_frp["frpRemotePort"])
+
     def test_secret_url_notifications_cancelled_cancels_running_call(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

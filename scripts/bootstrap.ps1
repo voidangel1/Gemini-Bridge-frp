@@ -7,6 +7,8 @@ param(
     [switch]$NoDesktop,
     [switch]$NoShortcut,
     [switch]$SkipCloudflared,
+    [switch]$SkipFrpc,
+    [string]$FrpVersion = '0.72.1',
     [switch]$Launch,
     [string]$PythonExe = '',
     [string]$InstallDir = '',
@@ -223,6 +225,40 @@ function Ensure-CloudflaredBinary([string]$CliDir) {
     }
 }
 
+function Ensure-FrpcBinary([string]$CliDir, [string]$TempDir, [string]$FrpVer) {
+    $existing = Get-Command frpc -ErrorAction SilentlyContinue
+    if ($existing) {
+        Write-Step "frpc already available: $($existing.Source)"
+        return $existing.Source
+    }
+    $localFrpc = Join-Path $CliDir 'frpc.exe'
+    if (Test-Path -LiteralPath $localFrpc) {
+        Write-Step "frpc already installed: $localFrpc"
+        return $localFrpc
+    }
+    $arch = Get-HostArch
+    $ver = if ([string]::IsNullOrWhiteSpace($FrpVer)) { '0.72.1' } else { $FrpVer.Trim().TrimStart('v') }
+    $frpAsset = "frp_${ver}_windows_${arch}.zip"
+    $frpUrl = "https://github.com/fatedier/frp/releases/download/v${ver}/$frpAsset"
+    $frpZip = Join-Path $TempDir $frpAsset
+    $frpExtract = Join-Path $TempDir 'frp-extract'
+    Write-Step "Downloading frpc v$ver ($frpAsset) for optional FRP tunnels..."
+    try {
+        Invoke-DownloadFile $frpUrl $frpZip
+        Expand-ZipClean $frpZip $frpExtract
+        $foundFrpc = Get-ChildItem -Path $frpExtract -Filter 'frpc.exe' -Recurse | Select-Object -First 1
+        if ($foundFrpc) {
+            Copy-Item -LiteralPath $foundFrpc.FullName -Destination $localFrpc -Force
+            Write-Step "Installed frpc: $localFrpc"
+            return $localFrpc
+        }
+        Write-WarnLine 'Downloaded frp archive did not contain frpc.exe.'
+    } catch {
+        Write-WarnLine "Could not download frpc automatically ($($_.Exception.Message)). You can place frpc.exe in $CliDir later."
+    }
+    return $null
+}
+
 function Copy-DesktopAssets([string]$RepoDir, [string]$VenvPython) {
     $pkgRoot = (& $VenvPython -c "import gemini_bridge, pathlib; print(pathlib.Path(gemini_bridge.__file__).parent)").Trim()
     $uiDest = Join-Path $pkgRoot 'ui_assets'
@@ -289,6 +325,8 @@ if (!$Web -and (Test-TruthyEnv 'GEMINI_BRIDGE_WEB')) { $Web = $true }
 if (!$NoDesktop -and (Test-TruthyEnv 'GEMINI_BRIDGE_NO_DESKTOP')) { $NoDesktop = $true }
 if (!$NoShortcut -and (Test-TruthyEnv 'GEMINI_BRIDGE_NO_SHORTCUT')) { $NoShortcut = $true }
 if (!$SkipCloudflared -and (Test-TruthyEnv 'GEMINI_BRIDGE_SKIP_CLOUDFLARED')) { $SkipCloudflared = $true }
+if (!$SkipFrpc -and (Test-TruthyEnv 'GEMINI_BRIDGE_SKIP_FRPC')) { $SkipFrpc = $true }
+if ($env:GEMINI_BRIDGE_FRP_VERSION) { $FrpVersion = $env:GEMINI_BRIDGE_FRP_VERSION }
 if (!$Launch -and (Test-TruthyEnv 'GEMINI_BRIDGE_LAUNCH')) { $Launch = $true }
 if ($env:GEMINI_BRIDGE_CHROME_ID) {
     $ChromeId += ($env:GEMINI_BRIDGE_CHROME_ID -split ',' | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
@@ -477,6 +515,10 @@ try {
     if (!$SkipCloudflared) {
         $cfPath = Ensure-CloudflaredBinary $cliDir
     }
+    $frpcPath = $null
+    if (!$SkipFrpc) {
+        $frpcPath = Ensure-FrpcBinary $cliDir $tempDir $FrpVersion
+    }
 
     # 7. Create Desktop Companion shortcut
     $lnkPath = $null
@@ -513,6 +555,9 @@ try {
     Write-Host "  CLI:        $exposedCli"
     if ($cfPath) {
         Write-Host "  Tunnel:     $cfPath"
+    }
+    if ($frpcPath) {
+        Write-Host "  FRP:        $frpcPath"
     }
     if ($lnkPath) {
         Write-Host "  Shortcut:   $lnkPath"

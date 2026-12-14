@@ -138,6 +138,35 @@ def _find_cloudflared():
     return None
 
 
+def _find_frpc():
+    env_path = (os.environ.get("GEMINI_BRIDGE_FRPC_BIN") or "").strip()
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("frpc")
+    if found:
+        return found
+    if os.name == "nt":
+        candidates = [
+            Path(sys.executable).resolve().parents[1] / "bin" / "frpc.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "GeminiBridge" / "install" / "bin" / "frpc.exe",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    else:
+        candidates = []
+        env_bin = (os.environ.get("GEMINI_BRIDGE_BIN_DIR") or "").strip()
+        if env_bin:
+            candidates.append(Path(env_bin).expanduser() / "frpc")
+        candidates.append(Path.home() / ".local" / "bin" / "frpc")
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
 def _find_ssh():
     found = shutil.which("ssh")
     if found:
@@ -162,9 +191,11 @@ def _resolve_tunnel_provider(explicit=None):
         "localhost.run": "localhost.run",
         "lhr": "localhost.run",
         "ssh": "localhost.run",
+        "frp": "frp",
+        "frpc": "frp",
     }
     if raw not in aliases:
-        raise ValueError(f"Unsupported tunnel provider: {raw!r} (expected auto, cloudflare, or localhost.run)")
+        raise ValueError(f"Unsupported tunnel provider: {raw!r} (expected auto, cloudflare, localhost.run, or frp)")
     return aliases[raw]
 
 
@@ -395,11 +426,11 @@ def _process_cmdline(pid):
 
 
 def _is_managed_tunnel_pid(pid, expected_process="cloudflared", *, expected_started_at=None):
-    """校验指定 PID 仍存活且确为预期的托管隧道进程（cloudflared 或 ssh），防止 PID 复用误杀无关进程。"""
+    """校验指定 PID 仍存活且确为预期的托管隧道进程（cloudflared、ssh 或 frpc），防止 PID 复用误杀无关进程。"""
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return False
     expected = (expected_process or "cloudflared").strip().casefold()
-    if expected not in ("cloudflared", "ssh"):
+    if expected not in ("cloudflared", "ssh", "frpc"):
         return False
     if os.name == "nt":
         try:
@@ -869,10 +900,215 @@ def named_tunnel(token, origin, port, *, directory=None):
         stop_tunnel_process(proc)
 
 
+def _write_runtime_frp_config(
+    directory,
+    *,
+    server_addr,
+    server_port,
+    token,
+    remote_port,
+    local_port,
+    proxy_name="",
+) -> Path:
+    addr = str(server_addr or "").strip()
+    if not addr or any(ch in addr for ch in ("\r", "\n", "\0")):
+        raise ValueError(t("desktop.frp_tunnel_missing_settings", directory=directory))
+    if server_port in (None, ""):
+        srv_port = 7000
+    else:
+        try:
+            srv_port = int(server_port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(t("desktop.frp_tunnel_missing_settings", directory=directory)) from exc
+        if not 1 <= srv_port <= 65535:
+            raise ValueError(t("desktop.frp_tunnel_missing_settings", directory=directory))
+    if remote_port in (None, ""):
+        raise ValueError(t("desktop.frp_tunnel_missing_remote_port", directory=directory))
+    try:
+        rem_port = int(remote_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(t("desktop.frp_tunnel_missing_remote_port", directory=directory)) from exc
+    if not 1 <= rem_port <= 65535:
+        raise ValueError(t("desktop.frp_tunnel_missing_remote_port", directory=directory))
+    cleaned_token = str(token or "").strip()
+    if any(ch in cleaned_token for ch in ("\r", "\n", "\0")):
+        raise ValueError(t("desktop.frp_tunnel_missing_settings", directory=directory))
+    cleaned_name = str(proxy_name or "").strip() or f"gemini-bridge-{rem_port}"
+    if any(ch in cleaned_name for ch in ("\r", "\n", "\0")):
+        raise ValueError(t("desktop.frp_tunnel_missing_settings", directory=directory))
+    lines = [
+        f"serverAddr = {json.dumps(addr)}",
+        f"serverPort = {srv_port}",
+    ]
+    if cleaned_token:
+        lines.append('auth.method = "token"')
+        lines.append(f"auth.token = {json.dumps(cleaned_token)}")
+    lines.extend([
+        "",
+        "[[proxies]]",
+        f"name = {json.dumps(cleaned_name)}",
+        'type = "tcp"',
+        'localIP = "127.0.0.1"',
+        f"localPort = {int(local_port)}",
+        f"remotePort = {rem_port}",
+        "",
+    ])
+    target_dir = Path(directory) if directory is not None else state_dir()
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    config_file = target_dir / "frpc.runtime.toml"
+    tmp_file = target_dir / f".frpc.runtime.{os.getpid()}.tmp"
+    try:
+        tmp_file.write_text("\n".join(lines), encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp_file, 0o600)
+        os.replace(tmp_file, config_file)
+    finally:
+        tmp_file.unlink(missing_ok=True)
+    return config_file
+
+
+def start_frp_tunnel_process(
+    origin,
+    port,
+    *,
+    directory=None,
+    config_path=None,
+    server_addr=None,
+    server_port=None,
+    token=None,
+    remote_port=None,
+    proxy_name=None,
+    stop_event=None,
+):
+    """静默启动 frpc 隧道进程，返回 (validated_origin, proc)。"""
+    validated = validate_origin(origin, port)
+    if not validated.startswith("https://"):
+        raise ValueError(t("desktop.frp_tunnel_missing_origin", directory=directory))
+    cleaned_config = str(config_path or "").strip()
+    if cleaned_config:
+        effective_config = Path(cleaned_config).expanduser()
+        if not effective_config.is_file():
+            raise ValueError(t("desktop.frp_tunnel_missing_config", directory=directory, path=cleaned_config))
+    elif str(server_addr or "").strip():
+        effective_config = _write_runtime_frp_config(
+            directory,
+            server_addr=server_addr,
+            server_port=server_port,
+            token=token,
+            remote_port=remote_port,
+            local_port=port,
+            proxy_name=proxy_name or "",
+        )
+    else:
+        raise ValueError(t("desktop.frp_tunnel_missing_settings", directory=directory))
+    executable = _find_frpc()
+    if executable is None:
+        raise ValueError(t("desktop.frp_tunnel_missing_frpc", directory=directory))
+    _cleanup_stale_managed_tunnel(directory)
+    proc = subprocess.Popen(
+        [executable, "-c", str(effective_config)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=_NO_WINDOW,
+    )
+    _attach_windows_kill_on_close_job(proc)
+    _record_managed_tunnel(directory, proc, "frp", process_name="frpc")
+    try:
+        tail = bytearray()
+        tail_lock = threading.Lock()
+        ready_event = threading.Event()
+
+        def drain():
+            while chunk := proc.stdout.read1(4096):
+                with tail_lock:
+                    tail.extend(chunk)
+                    if len(tail) > 8192:
+                        del tail[:-8192]
+                    if b"start proxy success" in tail:
+                        ready_event.set()
+
+        drain_thread = threading.Thread(target=drain, daemon=True)
+        drain_thread.start()
+        deadline = threading.Event()
+        for _ in range(20):
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError(t("desktop.frp_tunnel_cancelled", directory=directory))
+            if ready_event.is_set():
+                break
+            if proc.poll() is not None:
+                drain_thread.join(timeout=1.5)
+                with tail_lock:
+                    detail = tail[-500:].decode(errors="replace").strip()
+                if not detail:
+                    detail = t("desktop.named_tunnel_exit_code", directory=directory, code=proc.returncode)
+                raise ValueError(t("desktop.frp_tunnel_failed", directory=directory, detail=detail))
+            deadline.wait(0.1)
+        return validated, proc
+    except BaseException:
+        stop_tunnel_process(proc)
+        raise
+
+
+@contextlib.contextmanager
+def frp_tunnel(
+    origin,
+    port,
+    *,
+    directory=None,
+    config_path=None,
+    server_addr=None,
+    server_port=None,
+    token=None,
+    remote_port=None,
+    proxy_name=None,
+):
+    """启动 frpc 隧道，配合自有服务器反代固定 HTTPS 域名使用。"""
+    validated, proc = start_frp_tunnel_process(
+        origin,
+        port,
+        directory=directory,
+        config_path=config_path,
+        server_addr=server_addr,
+        server_port=server_port,
+        token=token,
+        remote_port=remote_port,
+        proxy_name=proxy_name,
+    )
+    try:
+        yield validated, proc
+    finally:
+        stop_tunnel_process(proc)
+
+
 def _resolve_tunnel_context(mode, args, port, *, directory=None):
     origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_BRIDGE_ORIGIN")
     token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN")
+    frp_config = getattr(args, "frp_config", None) or os.environ.get("GEMINI_BRIDGE_FRP_CONFIG")
+    frp_server_addr = getattr(args, "frp_server_addr", None) or os.environ.get("GEMINI_BRIDGE_FRP_SERVER_ADDR")
+    frp_server_port = getattr(args, "frp_server_port", None)
+    if frp_server_port is None:
+        frp_server_port = os.environ.get("GEMINI_BRIDGE_FRP_SERVER_PORT")
+    frp_token = getattr(args, "frp_token", None) or os.environ.get("GEMINI_BRIDGE_FRP_TOKEN")
+    frp_remote_port = getattr(args, "frp_remote_port", None)
+    if frp_remote_port is None:
+        frp_remote_port = os.environ.get("GEMINI_BRIDGE_FRP_REMOTE_PORT")
+    frp_proxy_name = getattr(args, "frp_proxy_name", None) or os.environ.get("GEMINI_BRIDGE_FRP_PROXY_NAME")
     if mode == "tunnel":
+        resolved_provider = _resolve_tunnel_provider(getattr(args, "tunnel_provider", None))
+        has_frp = bool((frp_config or "").strip() or (frp_server_addr or "").strip())
+        if resolved_provider == "frp" or (not token_arg and has_frp and resolved_provider == "auto"):
+            return frp_tunnel(
+                origin_arg,
+                port,
+                directory=directory,
+                config_path=frp_config,
+                server_addr=frp_server_addr,
+                server_port=frp_server_port,
+                token=frp_token,
+                remote_port=frp_remote_port,
+                proxy_name=frp_proxy_name,
+            )
         if token_arg:
             return named_tunnel(token_arg, origin_arg, port, directory=directory)
         return quick_tunnel(port, directory=directory, provider=getattr(args, "tunnel_provider", None))
@@ -987,11 +1223,17 @@ def run_app(directory, args):
         "origin": args.origin if args.origin is not None else saved["origin"],
         "tunnelToken": args.tunnel_token if args.tunnel_token is not None else saved["tunnelToken"],
         "port": args.port if args.port is not None else saved["port"],
+        "tunnelProvider": args.tunnel_provider if args.tunnel_provider is not None else saved["tunnelProvider"],
+        "frpConfig": args.frp_config if args.frp_config is not None else saved["frpConfig"],
+        "frpServerAddr": args.frp_server_addr if args.frp_server_addr is not None else saved["frpServerAddr"],
+        "frpServerPort": args.frp_server_port if args.frp_server_port is not None else saved["frpServerPort"],
+        "frpToken": args.frp_token if args.frp_token is not None else saved["frpToken"],
+        "frpRemotePort": args.frp_remote_port if args.frp_remote_port is not None else saved["frpRemotePort"],
+        "frpProxyName": args.frp_proxy_name if args.frp_proxy_name is not None else saved["frpProxyName"],
         "noPlugins": bool(args.no_plugins),
         "plugins": list(args.plugin or []),
         "enablePower": bool(args.enable_power),
         "approvalWait": args.approval_wait,
-        "tunnelProvider": args.tunnel_provider,
     }
     controller = ServiceController(directory, initial_config)
     if not args.no_autostart:
@@ -1078,10 +1320,16 @@ def main(argv=None):
             serve.add_argument("--tunnel-token", help="Cloudflare Named Tunnel token for a fixed HTTPS domain")
             serve.add_argument(
                 "--tunnel-provider",
-                choices=("auto", "cloudflare", "localhost.run"),
+                choices=("auto", "cloudflare", "localhost.run", "frp"),
                 default=None,
-                help="Temporary tunnel provider: auto (Cloudflare with localhost.run SSH fallback), cloudflare, or localhost.run",
+                help="Tunnel provider: auto, cloudflare, localhost.run, or frp",
             )
+            serve.add_argument("--frp-config", help="Path to an existing frpc.toml configuration file")
+            serve.add_argument("--frp-server-addr", help="frps server address or IP")
+            serve.add_argument("--frp-server-port", type=int, help="frps server port (default 7000)")
+            serve.add_argument("--frp-token", help="frps auth token")
+            serve.add_argument("--frp-remote-port", type=int, help="frps remote port forwarded to local MCP port")
+            serve.add_argument("--frp-proxy-name", help="Optional frp proxy name")
         if name == "app":
             serve.add_argument("--mode", choices=("tunnel", "serve"), default=None,
                                help="Run with Cloudflare tunnel or local/reverse-proxy serve mode (defaults to saved preference)")

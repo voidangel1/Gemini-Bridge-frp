@@ -9,6 +9,8 @@ SOURCE_DIR="${GEMINI_BRIDGE_SOURCE_DIR:-}"
 INSTALL_WEB=false
 INSTALL_GODOT=false
 SKIP_CLOUDFLARED=false
+SKIP_FRPC=false
+FRP_VERSION="${GEMINI_BRIDGE_FRP_VERSION:-0.72.1}"
 EXTRA_CHROME_IDS=()
 
 is_truthy() {
@@ -21,6 +23,7 @@ is_truthy() {
 is_truthy "${GEMINI_BRIDGE_WEB:-}" && INSTALL_WEB=true
 is_truthy "${GEMINI_BRIDGE_GODOT:-}" && INSTALL_GODOT=true
 is_truthy "${GEMINI_BRIDGE_SKIP_CLOUDFLARED:-}" && SKIP_CLOUDFLARED=true
+is_truthy "${GEMINI_BRIDGE_SKIP_FRPC:-}" && SKIP_FRPC=true
 
 if [[ -n "${GEMINI_BRIDGE_CHROME_ID:-}" ]]; then
     IFS=',' read -r -a _env_ids <<< "${GEMINI_BRIDGE_CHROME_ID}"
@@ -40,6 +43,7 @@ Options:
   --web                 Install optional headless web preview & screenshot plugin
   --godot               Install optional Godot plugin
   --skip-cloudflared    Skip automatic cloudflared binary download
+  --skip-frpc           Skip automatic frpc binary download
   --help                Show this help message
 EOF
 }
@@ -58,6 +62,7 @@ while (($# > 0)); do
         --web) INSTALL_WEB=true; shift ;;
         --godot) INSTALL_GODOT=true; shift ;;
         --skip-cloudflared) SKIP_CLOUDFLARED=true; shift ;;
+        --skip-frpc) SKIP_FRPC=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -211,6 +216,36 @@ ensure_cloudflared() {
         fi
     fi
     warn "Could not download cloudflared automatically. You can install it separately later."
+    return 0
+}
+
+ensure_frpc() {
+    if command -v frpc >/dev/null 2>&1; then
+        log "frpc already available: $(command -v frpc)"
+        return 0
+    fi
+    if [[ -x "$BIN_DIR/frpc" ]]; then
+        log "frpc already installed: $BIN_DIR/frpc"
+        return 0
+    fi
+    local ver="${FRP_VERSION#v}"
+    local os_slug="linux"
+    [[ "$OS_NAME" == "Darwin" ]] && os_slug="darwin"
+    local frp_asset="frp_${ver}_${os_slug}_${ARCH}.tar.gz"
+    local frp_url="https://github.com/fatedier/frp/releases/download/v${ver}/${frp_asset}"
+    log "Downloading frpc v${ver} (${frp_asset}) for optional FRP tunnels..."
+    mkdir -p -- "$TMP_DIR/frp-extract"
+    if download_file "$frp_url" "$TMP_DIR/$frp_asset" && tar -xzf "$TMP_DIR/$frp_asset" -C "$TMP_DIR/frp-extract"; then
+        local found_frpc=""
+        found_frpc="$(find "$TMP_DIR/frp-extract" -type f -name frpc | head -n 1 || true)"
+        if [[ -n "$found_frpc" ]]; then
+            mv -- "$found_frpc" "$BIN_DIR/frpc"
+            chmod 755 "$BIN_DIR/frpc"
+            log "Installed frpc: $BIN_DIR/frpc"
+            return 0
+        fi
+    fi
+    warn "Could not download frpc automatically. You can install it separately later."
     return 0
 }
 
@@ -398,6 +433,9 @@ log "Registering browser Native Messaging hosts..."
 if ! $SKIP_CLOUDFLARED; then
     ensure_cloudflared
 fi
+if ! $SKIP_FRPC; then
+    ensure_frpc
+fi
 
 printf '\n============================================================\n'
 printf '  Gemini Bridge installation complete!\n'
@@ -405,6 +443,9 @@ printf '============================================================\n'
 printf '  CLI:        %s\n' "$COMMAND_PATH"
 if [[ -x "$BIN_DIR/cloudflared" ]]; then
     printf '  Tunnel:     %s\n' "$BIN_DIR/cloudflared"
+fi
+if [[ -x "$BIN_DIR/frpc" ]]; then
+    printf '  FRP:        %s\n' "$BIN_DIR/frpc"
 fi
 if $EXT_READY; then
     printf '  Extension:  %s\n' "$EXT_DIR"
